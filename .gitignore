@@ -1,4 +1,6 @@
 test_bptree
 test_pager
+test_node
+test_dbtree
 *.dSYM/
 *.db
