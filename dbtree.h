@@ -12,6 +12,7 @@ void    dbt_close(DBTree *t);
 
 bool dbt_get(const DBTree *t, int64_t key, int64_t *value);
 void dbt_insert(DBTree *t, int64_t key, int64_t value); /* overwrites */
+bool dbt_delete(DBTree *t, int64_t key); /* false if key is absent */
 void dbt_scan(const DBTree *t, int64_t lo, int64_t hi,  /* lo <= key <= hi */
               bpt_scan_fn fn, void *ctx);
 

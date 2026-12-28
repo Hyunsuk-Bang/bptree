@@ -165,6 +165,111 @@ static void test_random(void)
     dbt_close(t);
 }
 
+static long file_size(void)
+{
+    FILE *f = fopen(PATH, "rb");
+    EXPECT(f != NULL);
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fclose(f);
+    return size;
+}
+
+static void test_leaf_delete(void)
+{
+    DBTree *t = dbt_open(PATH);
+    int64_t v;
+    EXPECT(!dbt_delete(t, 1));
+    for (int64_t k = 1; k <= 3; k++)
+        dbt_insert(t, k, k * 10);
+    EXPECT(!dbt_delete(t, 4));
+    EXPECT(dbt_delete(t, 2));
+    EXPECT(!dbt_delete(t, 2));
+    t = reopen(t);
+    EXPECT(dbt_check(t) == 2);
+    EXPECT(dbt_get(t, 1, &v) && v == 10);
+    EXPECT(!dbt_get(t, 2, &v));
+    EXPECT(dbt_get(t, 3, &v) && v == 30);
+    EXPECT(dbt_delete(t, 1));
+    EXPECT(dbt_delete(t, 3));
+    EXPECT(dbt_check(t) == 0);
+    dbt_close(t);
+}
+
+/* Ascending deletes fix from the right sibling, descending from the left. */
+static void test_delete_all(void)
+{
+    for (int desc = 0; desc <= 1; desc++) {
+        remove(PATH);
+        DBTree *t = dbt_open(PATH);
+        Model m = {0};
+        for (int64_t k = 0; k < KEYS; k++) {
+            dbt_insert(t, k, k * 10);
+            m.present[k] = true;
+            m.value[k] = k * 10;
+            m.count++;
+        }
+        for (int64_t i = 0; i < KEYS; i++) {
+            int64_t k = desc ? KEYS - 1 - i : i;
+            EXPECT(dbt_delete(t, k));
+            EXPECT(!dbt_delete(t, k));
+            m.present[k] = false;
+            EXPECT(dbt_check(t) == --m.count);
+            if (i % 50 == 0) {
+                t = reopen(t);
+                compare(t, &m);
+            }
+        }
+        dbt_close(t);
+    }
+}
+
+static void test_page_reuse(void)
+{
+    long size = 0;
+    for (int round = 0; round < 5; round++) {
+        DBTree *t = dbt_open(PATH);
+        for (int64_t k = 0; k < KEYS; k++)
+            dbt_insert(t, k, k);
+        for (int64_t k = 0; k < KEYS; k++)
+            EXPECT(dbt_delete(t, k));
+        EXPECT(dbt_check(t) == 0);
+        dbt_close(t);
+        if (round == 0)
+            size = file_size();
+        EXPECT(file_size() == size); /* later rounds must not grow it */
+    }
+}
+
+static void test_random_delete(void)
+{
+    DBTree *t = dbt_open(PATH);
+    Model m = {0};
+    for (int i = 0; i < OPS; i++) {
+        int64_t k = rand() % KEYS;
+        /* mostly inserts for a while, then mostly deletes, and so on */
+        if (rand() % 10 < (i / 1000 % 2 ? 2 : 8)) {
+            dbt_insert(t, k, i);
+            m.count += !m.present[k];
+            m.present[k] = true;
+            m.value[k] = i;
+        } else {
+            EXPECT(dbt_delete(t, k) == m.present[k]);
+            m.count -= m.present[k];
+            m.present[k] = false;
+        }
+        EXPECT(dbt_check(t) == m.count);
+        if (i % 100 == 0) {
+            if (rand() % 2)
+                t = reopen(t);
+            compare(t, &m);
+        }
+    }
+    t = reopen(t);
+    compare(t, &m);
+    dbt_close(t);
+}
+
 int main(int argc, char **argv)
 {
     unsigned seed = argc > 1 ? (unsigned)strtoul(argv[1], NULL, 10) : 1;
@@ -181,6 +286,10 @@ int main(int argc, char **argv)
         {"leaf split", test_leaf_split},
         {"sequential insert", test_sequential},
         {"random insert", test_random},
+        {"delete from a leaf", test_leaf_delete},
+        {"delete everything", test_delete_all},
+        {"page reuse", test_page_reuse},
+        {"random insert and delete", test_random_delete},
     };
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {
         printf("%zu. %s\n", i + 1, tests[i].name);

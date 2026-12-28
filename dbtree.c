@@ -5,6 +5,7 @@
  * whoever changes a node saves it before returning.
  */
 #include "dbtree.h"
+#include "bptree.h"
 #include "node.h"
 #include "pager.h"
 
@@ -21,12 +22,6 @@ typedef struct {
     int64_t sep;
     PageId  right; /* NO_PAGE if there was no split */
 } Split;
-
-#define TODO(what)                                                         \
-    do {                                                                   \
-        fprintf(stderr, "%s:%d: TODO: %s\n", __FILE__, __LINE__, (what));  \
-        exit(2);                                                           \
-    } while (0)
 
 #define CHECK(cond)                                                        \
     do {                                                                   \
@@ -90,13 +85,6 @@ static void internal_insert_at(Node *n, uint32_t i, Split s)
 
 /* ---- open and close --------------------------------------------------- */
 
-/*
- * TODO 1. Open the file and make sure the tree has a root.
- *   - pager_open can return NULL: return NULL too
- *   - allocate the DBTree and store the pager in it
- *   - a new file has pager_root == NO_PAGE: node_alloc an empty leaf and
- *     pager_set_root it. In an existing file the root is already there
- */
 DBTree *dbt_open(const char *path)
 {
     Pager *p = pager_open(path);
@@ -114,9 +102,6 @@ DBTree *dbt_open(const char *path)
     return dbt;
 }
 
-/*
- * TODO 2. Close the pager and free the DBTree. NULL is allowed.
- */
 void dbt_close(DBTree *t)
 {
     if (t == NULL) return;
@@ -126,11 +111,6 @@ void dbt_close(DBTree *t)
 
 /* ---- search ----------------------------------------------------------- */
 
-/*
- * TODO 3. Load the leaf that would contain key into *n.
- *   - start by loading the root page
- *   - while *n is not a leaf, load the right child over it
- */
 static void find_leaf(const DBTree *t, int64_t key, Node *n)
 {
     node_load(t->pager, pager_root(t->pager), n);
@@ -140,9 +120,6 @@ static void find_leaf(const DBTree *t, int64_t key, Node *n)
     }
 }
 
-/*
- * TODO 4. As in bptree.c, but the leaf is a local Node filled by find_leaf.
- */
 bool dbt_get(const DBTree *t, int64_t key, int64_t *value)
 {
     Node leaf;
@@ -153,10 +130,6 @@ bool dbt_get(const DBTree *t, int64_t key, int64_t *value)
     return true;
 }
 
-/*
- * TODO 5. As in bptree.c, except for moving to the next leaf:
- *   - next is a page id, so load it; stop when it is NO_PAGE
- */
 void dbt_scan(const DBTree *t, int64_t lo, int64_t hi, bpt_scan_fn fn,
               void *ctx)
 {
@@ -182,13 +155,6 @@ void dbt_scan(const DBTree *t, int64_t lo, int64_t hi, bpt_scan_fn fn,
 
 /* ---- insert ----------------------------------------------------------- */
 
-/*
- * TODO 8. *n is a leaf with BPT_MAX_KEYS + 1 keys, and belongs in page id.
- *   - node_alloc the right half; it gives you both its page id and its Node
- *   - move the upper half over and fix both next links, now page ids
- *   - TWO nodes changed: save both
- *   - return the separator and the right half's page id
- */
 static Split split_leaf(Pager *p, PageId id, Node *n)
 {
     Node nn;
@@ -208,10 +174,6 @@ static Split split_leaf(Pager *p, PageId id, Node *n)
     return (Split){nn.keys[0], nn_id};
 }
 
-/*
- * TODO 9. The same for an internal node: push the separator up, no next links,
- * and save both halves.
- */
 static Split split_internal(Pager *p, PageId id, Node *n)
 {
     Node nn;
@@ -229,22 +191,13 @@ static Split split_internal(Pager *p, PageId id, Node *n)
     return (Split){sep, nn_id};
 }
 
-/*
- * TODO 6. Insert under the node in page id.
- *   - load it into a local Node first
- *   - leaf: overwrite or leaf_insert_at, as before
- *   - internal: recurse with the child's page id; if it split,
- *     internal_insert_at
- *   - if the node changed: when it overflows, return split_*(), which saves
- *     it; otherwise node_save it yourself
- */
 static Split insert_rec(Pager *p, PageId id, int64_t key, int64_t value)
 {
     Split s = {0, NO_PAGE};
     Node node;
     node_load(p, id, &node);
     if (node.leaf) {
-        int i = lower_bound(&node, key);
+        uint32_t i = lower_bound(&node, key);
         if (i < node.nkeys && node.keys[i] == key) {
             node.values[i] = value;
             node_save(p, id, &node);
@@ -264,10 +217,6 @@ static Split insert_rec(Pager *p, PageId id, int64_t key, int64_t value)
     return s;
 }
 
-/*
- * TODO 7. Insert at the root. If it split, node_alloc a new internal root,
- * fill it in, SAVE it, then pager_set_root.
- */
 void dbt_insert(DBTree *t, int64_t key, int64_t value)
 {
     Split s = insert_rec(t->pager, pager_root(t->pager), key, value);
@@ -281,6 +230,171 @@ void dbt_insert(DBTree *t, int64_t key, int64_t value)
         node_save(t->pager, nr_id, &nr);
         pager_set_root(t->pager, nr_id);
     }
+}
+
+/* ---- delete ----------------------------------------------------------- */
+
+static void leaf_remove_at(Node *n, uint32_t i)
+{
+    CHECK(n->leaf);
+    CHECK(i < n->nkeys);
+
+    n->nkeys--;
+    memmove(n->keys + i, n->keys + i + 1, (n->nkeys - i) * sizeof(n->keys[0]));
+    memmove(n->values + i, n->values + i + 1, (n->nkeys - i) * sizeof(n->values[0]));
+}
+
+/*
+ * The next three change the parent and two of its children, and save them all.
+ * *parent is the caller's copy of page parent_id; it is updated too.
+ */
+
+static void borrow_from_left(Pager *p, PageId parent_id, Node *parent,
+                             uint32_t i)
+{
+    CHECK(i > 0);
+    Node left, child;
+    node_load(p, parent->children[i - 1], &left);
+    node_load(p, parent->children[i], &child);
+
+    memmove(child.keys + 1, child.keys, child.nkeys * sizeof(child.keys[0]));
+    if (child.leaf) {
+        memmove(child.values + 1, child.values, child.nkeys * sizeof(child.values[0]));
+        child.keys[0] = left.keys[left.nkeys - 1];
+        child.values[0] = left.values[left.nkeys - 1];
+        parent->keys[i - 1] = child.keys[0];
+    } else {
+        memmove(child.children + 1, child.children, (child.nkeys + 1) * sizeof(child.children[0]));
+        child.keys[0] = parent->keys[i - 1];
+        child.children[0] = left.children[left.nkeys];
+        parent->keys[i - 1] = left.keys[left.nkeys - 1];
+    }
+    left.nkeys--;
+    child.nkeys++;
+
+    node_save(p, parent->children[i - 1], &left);
+    node_save(p, parent->children[i], &child);
+    node_save(p, parent_id, parent);
+}
+
+static void borrow_from_right(Pager *p, PageId parent_id, Node *parent,
+                              uint32_t i)
+{
+    CHECK(i < parent->nkeys);
+    Node child, right;
+    node_load(p, parent->children[i], &child);
+    node_load(p, parent->children[i + 1], &right);
+
+    if (child.leaf) {
+        child.keys[child.nkeys] = right.keys[0];
+        child.values[child.nkeys] = right.values[0];
+        memmove(right.values, right.values + 1, (right.nkeys - 1) * sizeof(right.values[0]));
+        parent->keys[i] = right.keys[1];
+    } else {
+        child.keys[child.nkeys] = parent->keys[i];
+        child.children[child.nkeys + 1] = right.children[0];
+        memmove(right.children, right.children + 1, right.nkeys * sizeof(right.children[0]));
+        parent->keys[i] = right.keys[0];
+    }
+    memmove(right.keys, right.keys + 1, (right.nkeys - 1) * sizeof(right.keys[0]));
+    right.nkeys--;
+    child.nkeys++;
+
+    node_save(p, parent->children[i], &child);
+    node_save(p, parent->children[i + 1], &right);
+    node_save(p, parent_id, parent);
+}
+
+/* Merges children[i + 1] into children[i] and frees its page. */
+static void merge_children(Pager *p, PageId parent_id, Node *parent,
+                           uint32_t i)
+{
+    CHECK(i < parent->nkeys);
+    PageId right_id = parent->children[i + 1];
+    Node child, right;
+    node_load(p, parent->children[i], &child);
+    node_load(p, right_id, &right);
+
+    if (child.leaf) {
+        memcpy(child.keys + child.nkeys, right.keys, right.nkeys * sizeof(right.keys[0]));
+        memcpy(child.values + child.nkeys, right.values, right.nkeys * sizeof(right.values[0]));
+        child.nkeys += right.nkeys;
+        child.next = right.next;
+    } else {
+        child.keys[child.nkeys] = parent->keys[i];
+        memcpy(child.keys + child.nkeys + 1, right.keys, right.nkeys * sizeof(right.keys[0]));
+        memcpy(child.children + child.nkeys + 1, right.children, (right.nkeys + 1) * sizeof(right.children[0]));
+        child.nkeys += right.nkeys + 1;
+    }
+
+    uint32_t after = parent->nkeys - i - 1;
+    memmove(parent->keys + i, parent->keys + i + 1, after * sizeof(parent->keys[0]));
+    memmove(parent->children + i + 1, parent->children + i + 2, after * sizeof(parent->children[0]));
+    parent->nkeys--;
+
+    node_save(p, parent->children[i], &child);
+    node_save(p, parent_id, parent);
+    pager_free(p, right_id);
+}
+
+static void fix_child(Pager *p, PageId parent_id, Node *parent, uint32_t i)
+{
+    bool has_left = i > 0;
+    bool has_right = i < parent->nkeys;
+    Node left_child;
+    Node right_child;
+    if (has_left) node_load(p, parent->children[i-1], &left_child);
+    if (has_right) node_load(p, parent->children[i+1], &right_child);
+
+    if(has_left && left_child.nkeys - 1 >= BPT_MIN_KEYS) {
+        borrow_from_left(p, parent_id, parent, i);
+    } else if (has_right && right_child.nkeys - 1 >= BPT_MIN_KEYS) {
+        borrow_from_right(p, parent_id, parent, i);
+    } else if (has_left) {
+        merge_children(p, parent_id, parent, i-1);
+    } else {
+        merge_children(p, parent_id, parent, i);
+    }
+}
+
+static bool delete_rec(Pager *p, PageId id, int64_t key)
+{
+    Node node;
+    node_load(p, id, &node);
+    if (node.leaf) {
+        uint32_t i = lower_bound(&node, key);
+        if (i < node.nkeys && node.keys[i] == key) {
+            leaf_remove_at(&node, i);
+            node_save(p, id, &node);
+            return true;
+        }
+        return false;
+    }
+
+    int ci = child_index(&node, key);
+    bool found = delete_rec(p, node.children[ci], key);
+
+    Node child_node;
+    node_load(p, node.children[ci], &child_node);
+    if(child_node.nkeys < BPT_MIN_KEYS) {
+        fix_child(p, id, &node, ci);
+    }
+    return found;
+}
+
+bool dbt_delete(DBTree *t, int64_t key)
+{
+    bool found = delete_rec(t->pager, pager_root(t->pager), key);
+    if (found) {
+        Node root;
+        node_load(t->pager, pager_root(t->pager), &root);
+        if (!root.leaf && root.nkeys == 0) {
+            PageId root_id = pager_root(t->pager);
+            pager_set_root(t->pager, root.children[0]);
+            pager_free(t->pager, root_id);
+        }
+    }
+    return found;
 }
 
 /* ---- debugging -------------------------------------------------------- */
